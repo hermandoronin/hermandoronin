@@ -109,7 +109,9 @@ def add(b, x, y, sw, op):
 # ---------------------------------------------------------------- hero ------
 W, H = 1100, 500
 CX, YH, FOC, HC = 560, 272, 600, 2.0
-SHIP = (3.25, 9.6, -34)  # X, Z, heading in degrees
+SHIP = (3.3, 8.7, 196)  # midship X, Z and heading in degrees: bow towards camera-left
+SHIP_L, SHIP_B = 6.0, 1.0
+LIGHT = (-0.5, 0.82, -0.55)
 
 
 def wave(X, Z):
@@ -121,103 +123,249 @@ def proj(X, Y, Z):
     return CX + FOC * X / Z, YH + FOC * (HC - Y) / Z
 
 
+def _unit(v):
+    l = math.sqrt(sum(c * c for c in v)) or 1.0
+    return tuple(c / l for c in v)
+
+
+def to_local(X, Z):
+    a = math.radians(SHIP[2])
+    dx, dz = X - SHIP[0], Z - SHIP[1]
+    return dx * math.cos(a) + dz * math.sin(a), -dx * math.sin(a) + dz * math.cos(a)
+
+
+def sea_y(X, Z):
+    """Sea surface, calmed close to the hull so the ship sits in the water."""
+    x, z = to_local(X, Z)
+    d = math.hypot(max(0.0, abs(x) - SHIP_L / 2), max(0.0, abs(z) - SHIP_B / 2))
+    return wave(X, Z) * (1 - 0.85 * math.exp(-(d / 1.3) ** 2))
+
+
 def ship_points():
-    """Synthetic scan of a small cargo ship: (X, Y, Z, kind), kind 'e' = edge, 'f' = face."""
-    L, B, D = 4.4, 0.8, 0.55
-    Xs, Zs, a = SHIP[0], SHIP[1], math.radians(SHIP[2])
-    Ys = wave(Xs, Zs) * 0.4
+    """Synthetic scan of a container ship: (hull, wake), each a list of (X, Y, Z, stroke, opacity)."""
+    L, B, D = SHIP_L, SHIP_B, 0.5
+    Xs, Zs = SHIP[0], SHIP[1]
+    a = math.radians(SHIP[2])
     ca, sa = math.cos(a), math.sin(a)
+    lt = _unit(LIGHT)
     cam = (0.0, HC, 0.0)
+    rnd = random.Random(11)
+    hull, wake = [], []
 
     def world(x, y, z):
-        return Xs + x * ca - z * sa, Ys + y, Zs + x * sa + z * ca
+        return Xs + x * ca - z * sa, y, Zs + x * sa + z * ca
 
-    def visible(p, nrm):
-        nx, ny, nz = nrm[0] * ca - nrm[2] * sa, nrm[1], nrm[0] * sa + nrm[2] * ca
-        P = world(*p)
-        return nx * (cam[0] - P[0]) + ny * (cam[1] - P[1]) + nz * (cam[2] - P[2]) > 0
+    def wn(nrm):
+        return _unit((nrm[0] * ca - nrm[2] * sa, nrm[1], nrm[0] * sa + nrm[2] * ca))
 
-    pts = []
+    def faces_cam(p, nrm):
+        P, N = world(*p), wn(nrm)
+        return sum(N[i] * (cam[i] - P[i]) for i in range(3)) > 0
 
-    def seg(p, q, step, kind="e"):
+    def emit(p, nrm=None, base=0.9, sw=1.25, occ=False):
+        op = base
+        if nrm is not None:
+            if not faces_cam(p, nrm):
+                return
+            N = wn(nrm)
+            op = base * (0.3 + 0.7 * max(0.0, sum(N[i] * lt[i] for i in range(3))))
+        hull.append((*world(*p), sw, op, occ))
+
+    def line(p, q, base=0.95, sw=1.45, step=0.02):
         k = max(1, int(math.dist(p, q) / step))
         for i in range(k + 1):
-            t = i / k
-            pts.append((*world(*(p[j] + (q[j] - p[j]) * t for j in range(3))), kind))
+            emit(tuple(p[j] + (q[j] - p[j]) * i / k for j in range(3)), None, base, sw)
 
-    def quad(o, u, v, nrm, step):
-        if not visible(o, nrm):
-            return False
+    def grid(o, u, v, nrm, base, step=0.03, margin=0.0, skip=None, occ=False):
+        """Dots on the rectangle o + s*u + t*v, inset by margin."""
         lu, lv = math.hypot(*u), math.hypot(*v)
-        for i in range(1, max(1, int(lu / step))):
-            for j in range(1, max(1, int(lv / step))):
-                s, t = i * step / lu, j * step / lv
-                pts.append((*world(*(o[k] + u[k] * s + v[k] * t for k in range(3))), "f"))
-        return True
+        if lu <= 2 * margin or lv <= 2 * margin:
+            return
+        nu, nv = max(1, round((lu - 2 * margin) / step)), max(1, round((lv - 2 * margin) / step))
+        for i in range(nu + 1):
+            for j in range(nv + 1):
+                s = (margin + (lu - 2 * margin) * i / nu) / lu
+                t = (margin + (lv - 2 * margin) * j / nv) / lv
+                if skip and skip(t * lv):
+                    continue
+                emit(tuple(o[k] + u[k] * s + v[k] * t for k in range(3)), nrm, base, occ=occ)
 
-    def box(x0, x1, y0, y1, z0, z1, step=0.075):
-        faces = [((x0, y0, z0), (x1 - x0, 0, 0), (0, y1 - y0, 0), (0, 0, -1)),
-                 ((x0, y0, z1), (x1 - x0, 0, 0), (0, y1 - y0, 0), (0, 0, 1)),
-                 ((x0, y0, z0), (0, 0, z1 - z0), (0, y1 - y0, 0), (-1, 0, 0)),
-                 ((x1, y0, z0), (0, 0, z1 - z0), (0, y1 - y0, 0), (1, 0, 0)),
-                 ((x0, y1, z0), (x1 - x0, 0, 0), (0, 0, z1 - z0), (0, 1, 0))]
-        vis = [quad(o, u, v, nr, step) for o, u, v, nr in faces]
-        c = [(x, y, z) for x in (x0, x1) for y in (y0, y1) for z in (z0, z1)]
-        for i, p in enumerate(c):
-            for q in c[i + 1:]:
-                if sum(p[k] != q[k] for k in range(3)) == 1:
-                    seg(p, q, 0.03)
-        return vis
+    def block(x0, x1, y0, y1, z0, z1, base=0.9, skip=None, roof=True, step=0.03):
+        sides = {(0, 0, -1): ((x0, y0, z0), (x1 - x0, 0, 0)), (0, 0, 1): ((x0, y0, z1), (x1 - x0, 0, 0)),
+                 (-1, 0, 0): ((x0, y0, z0), (0, 0, z1 - z0)), (1, 0, 0): ((x1, y0, z0), (0, 0, z1 - z0))}
+        c = ((x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2)
+        vis = {}
+        for nrm, (o, u) in sides.items():
+            cc = tuple(c[k] + nrm[k] * (abs(x1 - x0) if k == 0 else abs(z1 - z0)) / 2 for k in range(3))
+            vis[nrm] = faces_cam(cc, nrm)
+            if vis[nrm]:
+                grid(o, u, (0, y1 - y0, 0), nrm, base, step, 0, skip, occ=True)
+        if roof:
+            grid((x0, y1, z0), (x1 - x0, 0, 0), (0, 0, z1 - z0), (0, 1, 0), base, step)
+        for x, z, n1, n2 in ((x0, z0, (-1, 0, 0), (0, 0, -1)), (x1, z0, (1, 0, 0), (0, 0, -1)),
+                             (x0, z1, (-1, 0, 0), (0, 0, 1)), (x1, z1, (1, 0, 0), (0, 0, 1))):
+            if vis[n1] or vis[n2]:
+                line((x, y0, z), (x, y1, z), base * 0.9, 1.3)
+        for p, q in (((x0, y1, z0), (x1, y1, z0)), ((x0, y1, z1), (x1, y1, z1)),
+                     ((x0, y1, z0), (x0, y1, z1)), ((x1, y1, z0), (x1, y1, z1))) if roof else ():
+            line(p, q, base * 0.95, 1.35)
 
-    # hull outline in plan, counter-clockwise in (x, z)
-    xb = L / 2 - 1.35
-    outline = [(-L / 2 + i * (xb + L / 2) / 20, -B / 2) for i in range(21)]
-    outline += [(xb + 1.35 * t / 16, -B / 2 * math.cos(t / 16 * math.pi / 2)) for t in range(1, 17)]
-    outline += [(x, -z) for x, z in reversed(outline[:-1])]
-    deck_y = lambda x: D + 0.16 * max(0.0, (x - (L / 2 - 1.1)) / 1.1) ** 2
-    for (x0, z0), (x1, z1) in zip(outline, outline[1:] + outline[:1]):
-        nrm = (z1 - z0, 0, -(x1 - x0))
-        seg((x0, deck_y(x0), z0), (x1, deck_y(x1), z1), 0.03)
-        seg((x0, 0.0, z0), (x1, 0.0, z1), 0.035)
-        if visible((x0, 0.2, z0), nrm):
-            m = max(1, int(math.dist((x0, z0), (x1, z1)) / 0.075))
-            for i in range(m):
-                x, z = x0 + (x1 - x0) * i / m, z0 + (z1 - z0) * i / m
-                for j in range(1, int(deck_y(x) / 0.075)):
-                    pts.append((*world(x, j * 0.075, z), "f"))
-    # deck plating, hatch coamings, accommodation, bridge wings, funnel, mast
-    for i in range(int((L - 0.4) / 0.11)):
-        x = -L / 2 + 0.2 + i * 0.11
-        half = B / 2 - 0.05 if x < xb else (B / 2) * math.cos((x - xb) / 1.35 * math.pi / 2) - 0.05
-        for j in range(int(2 * half / 0.11) + 1):
-            pts.append((*world(x, deck_y(x), -half + j * 0.11), "f"))
-    for k in range(4):
-        x0 = -0.75 + k * 0.62
-        box(x0, x0 + 0.5, D, D + 0.09, -0.27, 0.27, step=0.09)
-    box(-L / 2 + 0.12, -L / 2 + 0.95, D, D + 0.82, -0.31, 0.31)
-    box(-L / 2 + 0.62, -L / 2 + 0.95, D + 0.7, D + 0.82, -0.41, 0.41, step=0.06)
-    box(-L / 2 + 0.22, -L / 2 + 0.52, D + 0.82, D + 1.18, -0.13, 0.13, step=0.06)
-    seg((L / 2 - 0.55, deck_y(L / 2 - 0.55), 0), (L / 2 - 0.55, D + 0.95, 0), 0.025)
-    seg((-L / 2 + 0.75, D + 0.82, 0), (-L / 2 + 0.75, D + 1.25, 0), 0.025)
-    return pts
+    # ---- hull: raked stem, fine entrance with flare, sheer rising to the bow, transom stern
+    xf, xa = 0.9, -2.2
+    stem = lambda y: L / 2 - 0.3 + 0.32 * y
+
+    def deck(x):
+        h = D
+        if x > 0.5:
+            h += 0.17 * ((x - 0.5) / 2.5) ** 2
+        if x < -2.3:
+            h += 0.05 * ((-2.3 - x) / 0.7) ** 2
+        return h
+
+    def half(x, y):
+        s = stem(y)
+        if x >= s:
+            return 0.0
+        f = 1.0
+        if x > xf:
+            f = max(0.0, 1 - ((x - xf) / (s - xf)) ** 1.8) ** 0.6
+        elif x < xa:
+            f = 1 - 0.14 * ((xa - x) / (xa + L / 2)) ** 2
+        return B / 2 * f * (1 + 0.06 * y)
+
+    st = 0.032
+    x = -L / 2
+    while x < stem(0.75):
+        y = 0.0
+        while y <= deck(x) + 1e-6:
+            b = half(x, y)
+            if b > 0.004:
+                bx = (half(x + 0.01, y) - half(x - 0.01, y)) / 0.02
+                by = (half(x, y + 0.01) - half(x, max(0.0, y - 0.01))) / (0.01 + min(0.01, y))
+                tone = 0.6 if y < 0.1 else 1.0  # dark boot-topping band at the waterline
+                emit((x, y, b), (-bx, -by, 1), 0.95 * tone)
+                emit((x, y, -b), (-bx, -by, -1), 0.95 * tone)
+            y += st
+        x += st
+    x = -L / 2
+    while x < L / 2 + 0.5:
+        yd = deck(x)
+        if x < stem(yd):
+            for side in (1, -1):
+                if side < 0 and -2.7 < x < 2.1:
+                    continue
+                emit((x, yd, side * half(x, yd)), None, 0.98 if side > 0 else 0.55, 1.5)
+                emit((x, 0.0, side * half(x, 0.0)), (0, 0, side), 1.0, 1.45)
+        x += 0.016
+    y = 0.0
+    while y < deck(stem(0.7)):
+        emit((stem(y), y, 0.0), None, 0.98, 1.5)
+        y += 0.016
+    bt = half(-L / 2, D)
+    grid((-L / 2, 0, -bt), (0, 0, 2 * bt), (0, deck(-L / 2), 0), (-1, 0, 0), 0.9)
+    for x0, x1 in ((2.12, stem(0.6) - 0.05), (-L / 2 + 0.03, -2.98)):
+        x = x0
+        while x < x1:
+            hb = half(x, deck(x)) - 0.03
+            z = -hb
+            while z < hb:
+                emit((x, deck(x), z), (0, 1, 0), 0.5)
+                z += 0.05
+            x += 0.05
+
+    # ---- container stacks, each box sampled on its own so the seams read as gaps
+    tiers = [5, 6, 7, 7, 8, 8, 8, 8, 7, 7, 6, 5]
+    lc, gap, th, m = 0.3, 0.032, 0.074, 0.007
+    x0 = -1.86
+    bays = []
+    for t in tiers:
+        x1 = x0 + lc
+        hw = min(B / 2 * 0.9, half(x1 + 0.02, D) - 0.035)
+        bays.append((x0, x1, t, hw, max(deck(x0), deck(x1)) + 0.03))
+        x0 = x1 + gap
+    for i, (x0, x1, t, hw, y0) in enumerate(bays):
+        rows = max(6, round(2 * hw / 0.082))
+        rw = 2 * hw / rows
+        tone = {(k, r): 0.5 + 0.5 * rnd.random() for k in range(t) for r in range(rows)}
+        for k in range(t):
+            ya, yb = y0 + k * th, y0 + (k + 1) * th
+            for side, r in ((1, rows - 1), (-1, 0)):
+                grid((x0, ya, side * hw), (lc, 0, 0), (0, th, 0), (0, 0, side), 0.95 * tone[k, r], 0.03, m, occ=True)
+        ytop = y0 + t * th
+        for r in range(rows):
+            za = -hw + r * rw
+            grid((x0, ytop, za), (lc, 0, 0), (0, 0, rw), (0, 1, 0), 0.95 * tone[t - 1, r], 0.03, m)
+        nxt = bays[i + 1] if i + 1 < len(bays) else None
+        kmin = 0 if nxt is None else max(0, round((nxt[4] + nxt[2] * th - y0) / th))
+        for k in range(kmin, t):
+            for r in range(rows):
+                grid((x1, y0 + k * th, -hw + r * rw), (0, th, 0), (0, 0, rw), (1, 0, 0), 0.95 * tone[k, r], 0.03, m, occ=True)
+        for p, q in (((x0, ytop, hw), (x1, ytop, hw)), ((x0, ytop, -hw), (x1, ytop, -hw)),
+                     ((x1, ytop, -hw), (x1, ytop, hw)), ((x0, ytop, -hw), (x0, ytop, hw))):
+            line(p, q, 0.75, 1.25)
+
+    # ---- accommodation with window rows, bridge with wings, funnel, masts
+    lev = 0.16
+    win = lambda h: (h % lev) > 0.075 and (h % lev) < 0.112
+    ya = deck(-2.35)
+    block(-2.62, -2.08, ya, ya + 0.96, -0.38, 0.38, 0.92, win, roof=False)
+    block(-2.42, -2.08, ya + 0.96, ya + 1.13, -0.56, 0.56, 0.95, lambda h: 0.045 < h < 0.115)
+    block(-2.62, -2.42, ya + 0.96, ya + 1.06, -0.38, 0.38, 0.85)
+    block(-2.99, -2.73, ya + 0.5, ya + 1.32, -0.14, 0.14, 0.85, lambda h: h > 0.74)
+    line((-2.24, ya + 1.13, 0), (-2.24, ya + 1.5, 0), 0.95, 1.3)
+    line((-2.24, ya + 1.4, -0.17), (-2.24, ya + 1.4, 0.17), 0.95, 1.3)
+    line((2.6, deck(2.6), 0), (2.6, deck(2.6) + 0.32, 0), 0.9, 1.3)
+
+    # ---- wake and bow wave on the sea surface
+    for _ in range(1500):
+        s = rnd.random() ** 1.5 * 8.0
+        x = -L / 2 - s
+        if rnd.random() < 0.55:
+            z = (1 if rnd.random() < 0.5 else -1) * (B / 2 * 0.9 + 0.3 * s) + rnd.gauss(0, 0.03 + 0.02 * s)
+        else:
+            z = rnd.gauss(0, B / 2 * 0.5 + 0.06 * s)
+        X, _, Z = world(x, 0, z)
+        wake.append((X, sea_y(X, Z) + 0.02, Z, 1.5, 0.95 * math.exp(-s / 3.0) * (0.55 + 0.45 * rnd.random())))
+    for _ in range(1100):
+        x = xf + rnd.random() ** 0.45 * (stem(0) - xf)
+        sd = 1 if rnd.random() < 0.8 else -1
+        k = (x - xf) / (stem(0) - xf)
+        z = sd * (half(x, 0) + abs(rnd.gauss(0, 0.03 + 0.16 * k * k)))
+        X, _, Z = world(x, 0, z)
+        wake.append((X, sea_y(X, Z) + 0.015 + 0.09 * k * k * rnd.random(), Z, 1.45, 0.35 + 0.6 * rnd.random()))
+    return hull, wake
 
 
 def hero(theme):
     p = PAL[theme]
     rnd = random.Random(7)
-    ship = ship_points()
-    sb, top, bottom = {}, {}, {}
-    for X, Y, Z, kind in ship:
+    hull, wake = ship_points()
+    sb, wb, top, bottom, zmin, zb = {}, {}, {}, {}, {}, {}
+    cell = 2.5
+    for X, Y, Z, sw, op, occ in hull:
+        if occ:
+            x, y = proj(X, Y, Z)
+            k = (int(x // cell), int(y // cell))
+            zb[k] = min(zb.get(k, 1e9), Z)
+    for X, Y, Z, sw, op, occ in hull:
         x, y = proj(X, Y, Z)
-        col = int(x // 3)
+        if Z > zb.get((int(x // cell), int(y // cell)), 1e9) + 0.3:
+            continue
+        col = int(x // 2)
         top[col], bottom[col] = min(top.get(col, 1e9), y), max(bottom.get(col, -1e9), y)
-        if kind == "e":
-            add(sb, x, y, 1.6, 0.95)
-        else:
-            add(sb, x, y, 1.3, 0.5 + 0.12 * rnd.random())
-    sxs = [proj(X, Y, Z)[0] for X, Y, Z, _ in ship]
-    sys_ = [proj(X, Y, Z)[1] for X, Y, Z, _ in ship]
-    ship_z = SHIP[1]
+        zmin[col] = min(zmin.get(col, 1e9), Z)
+        add(sb, x, y, sw, op)
+    sxs = [proj(X, Y, Z)[0] for X, Y, Z, *_ in hull]
+    sys_ = [proj(X, Y, Z)[1] for X, Y, Z, *_ in hull]
+
+    def behind(sx, sy, Z):
+        col = int(sx // 2)
+        return col in top and Z > zmin[col] and top[col] - 1 < sy < bottom[col] + 1
+
+    for X, Y, Z, sw, op in wake:
+        x, y = proj(X, Y, Z)
+        if not behind(x, y, Z) and 18 < x < W - 18 and y < H - 14:
+            add(wb, x, y, sw, op)
 
     sea = {}
     Z = 5.3
@@ -228,21 +376,19 @@ def hero(theme):
         depth = max(0.0, min(1.0, 1.12 - Z / 48)) ** 1.35
         sw = 1.0 + 2.5 * max(0.0, min(1.0, (16 - Z) / 10))
         while True:
-            sx, sy = proj(X, wave(X, Z), Z)
+            Y = sea_y(X, Z)
+            sx, sy = proj(X, Y, Z)
             if sx > W + 10:
                 break
-            if 18 < sx < W - 18 and YH < sy < H - 14:
-                col = int(sx // 3)
-                hidden = Z > ship_z - 0.6 and col in top and top[col] - 2 < sy < bottom[col] + 2
-                if not hidden:
-                    slope = (wave(X, Z + 0.06) - wave(X, Z - 0.06)) / 0.12
-                    shade = 0.62 + 0.38 * math.tanh(-slope * 2.2)
-                    edge = min(1.0, (sx - 18) / 120, (W - 18 - sx) / 120, (H - 14 - sy) / 40)
-                    add(sea, sx, sy, sw, depth * shade * max(edge, 0) * 1.15)
+            if 18 < sx < W - 18 and YH < sy < H - 14 and not behind(sx, sy, Z):
+                slope = (sea_y(X, Z + 0.06) - sea_y(X, Z - 0.06)) / 0.12
+                shade = 0.62 + 0.38 * math.tanh(-slope * 2.2)
+                edge = min(1.0, (sx - 18) / 120, (W - 18 - sx) / 120, (H - 14 - sy) / 40)
+                add(sea, sx, sy, sw, depth * shade * max(edge, 0) * 1.15)
             X += dx
         Z *= 1.052
 
-    pad = 16
+    pad = 14
     bx0, bx1, by0, by1 = min(sxs) - pad, max(sxs) + pad, min(sys_) - pad, max(sys_) + pad
     c = 14
     bracket = (f"M{n(bx0)} {n(by0 + c)}V{n(by0)}H{n(bx0 + c)}M{n(bx1 - c)} {n(by0)}H{n(bx1)}V{n(by0 + c)}"
@@ -250,7 +396,7 @@ def hero(theme):
     label = "vessel 0.97"
     lw = F["mono5"].width(label, 13) + 14
     body = [f'<rect x=".5" y=".5" width="{W - 1}" height="{H - 1}" rx="18" fill="{p["bg"]}" stroke="{p["line"]}"/>',
-            dots(sea, p["dot"]), dots(sb, p["dot"]),
+            dots(sea, p["dot"]), dots(wb, p["dot"]), dots(sb, p["dot"]),
             f'<path d="{bracket}" stroke="{p["acc"]}" stroke-width="2" fill="none"/>',
             f'<rect x="{n(bx0)}" y="{n(by0 - 25)}" width="{n(lw)}" height="20" rx="3" fill="{p["acc"]}"/>',
             text("mono5", label, bx0 + 7, by0 - 10.5, 13, p["onacc"]),
